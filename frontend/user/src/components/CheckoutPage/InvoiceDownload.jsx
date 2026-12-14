@@ -1,6 +1,11 @@
 import jsPDF from 'jspdf';
 import 'jspdf-autotable';
-import { formatCurrencyForPdf } from '@/lib/utils';
+import {
+  formatCurrencyForPdf,
+  getOrderNumber,
+  getPaymentAmountLabel,
+  isNoPaymentOrder,
+} from '@/lib/utils';
 
 export const downloadInvoice = (orderDetails) => {
   const doc = new jsPDF();
@@ -37,7 +42,7 @@ export const downloadInvoice = (orderDetails) => {
   doc.setFontSize(10);
   doc.setFont('helvetica', 'normal');
   doc.setTextColor(secondaryColor[0], secondaryColor[1], secondaryColor[2]);
-  doc.text(`Order ID: ${orderDetails._id || orderDetails.orderId}`, 14, currentY);
+  doc.text(`Order Number: ${getOrderNumber(orderDetails)}`, 14, currentY);
   currentY += 5;
   doc.text(
     `Order Date: ${new Date(orderDetails.createdAt || orderDetails.orderDate).toLocaleString()}`,
@@ -101,8 +106,19 @@ export const downloadInvoice = (orderDetails) => {
 
   // Order Summary Section
   const summaryStartY = billingStartY + 25;
+  // The total line depends on the payment state; a long label (e.g. cash to
+  // be collected on delivery) wraps inside the summary box.
+  const totalAmount = formatCurrencyForPdf(orderDetails.finalAmount);
+  const totalText = isNoPaymentOrder(orderDetails)
+    ? `Total: ${totalAmount} (No payment required)`
+    : getPaymentAmountLabel(orderDetails) === 'Paid Amount'
+      ? `Total Paid: ${totalAmount}`
+      : `${getPaymentAmountLabel(orderDetails)}: ${totalAmount}`;
+  doc.setFontSize(10);
+  doc.setFont('helvetica', 'bold');
+  const totalLines = doc.splitTextToSize(totalText, 72);
   doc.setFillColor(summaryBoxColor[0], summaryBoxColor[1], summaryBoxColor[2]);
-  doc.roundedRect(14, summaryStartY, 80, 40, 5, 5, 'F'); // Rounded box for the summary
+  doc.roundedRect(14, summaryStartY, 80, 40 + (totalLines.length - 1) * 5, 5, 5, 'F'); // Rounded box for the summary
 
   doc.setFont('helvetica', 'bold');
   doc.setTextColor(primaryColor[0], primaryColor[1], primaryColor[2]);
@@ -119,7 +135,7 @@ export const downloadInvoice = (orderDetails) => {
     summaryStartY + 27
   );
   doc.setFont('helvetica', 'bold');
-  doc.text(`Total Paid: ${formatCurrencyForPdf(orderDetails.finalAmount)}`, 18, summaryStartY + 33);
+  doc.text(totalLines, 18, summaryStartY + 33);
 
   // Footer Section
   doc.setFillColor(primaryColor[0], primaryColor[1], primaryColor[2]);
@@ -129,5 +145,5 @@ export const downloadInvoice = (orderDetails) => {
   doc.text('Thank you for shopping with SPECTRAX!', 105, 285, { align: 'center' });
 
   // Save the PDF
-  doc.save(`Invoice_${orderDetails._id || orderDetails.orderId}.pdf`);
+  doc.save(`Invoice_${getOrderNumber(orderDetails).replace(/^#/, '')}.pdf`);
 };

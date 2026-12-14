@@ -9,7 +9,13 @@ const Razorpay = require("razorpay"); // class itself, for the static validateWe
 const Wallet = require("../models/walletSchema");
 const crypto = require("crypto");
 const { HTTP_STATUS } = require("../constants/httpStatus");
-const { priceCartForCheckout, toPaise } = require("../utils/orderPricing");
+const {
+  priceCartForCheckout,
+  toPaise,
+  isZeroAmount,
+  NO_PAYMENT_REQUIRED,
+} = require("../utils/orderPricing");
+const { generateOrderNumber } = require("../utils/orderNumber");
 const {
   COMMON_MESSAGES,
   COUPON_MESSAGES,
@@ -40,16 +46,7 @@ const reserveStockForItems = async (products, session = null) => {
     );
 
     if (!updatedProduct) {
-      // Roll back any items already reserved before this failure
-      await Promise.all(
-        reservedItems.map((reserved) =>
-          Product.findOneAndUpdate(
-            { _id: reserved.productId, "variants._id": reserved.variantId },
-            { $inc: { "variants.$.availableQuantity": reserved.quantity } },
-            { session },
-          ),
-        ),
-      );
+      if (!session) await releaseStockForItems(reservedItems);
       return ORDER_MESSAGES.insufficientStockForProduct(item.name);
     }
 
@@ -60,30 +57,34 @@ const reserveStockForItems = async (products, session = null) => {
 };
 
 const releaseStockForItems = async (products, session = null) => {
-  await Promise.all(
-    products.map((item) =>
-      Product.findOneAndUpdate(
-        { _id: item.productId, "variants._id": item.variantId },
-        { $inc: { "variants.$.availableQuantity": item.quantity } },
-        { session },
-      ),
-    ),
-  );
+  for (const item of products) {
+    await Product.findOneAndUpdate(
+      { _id: item.productId, "variants._id": item.variantId },
+      { $inc: { "variants.$.availableQuantity": item.quantity } },
+      { session },
+    );
+  }
 };
 
-// Payments are always charged in Indian Rupees; the client cannot pick another
-// currency for a rupee amount.
+const clearCheckedOutCart = async (userId, session) => {
+  const clearedCart = await Cart.findOneAndUpdate(
+    { userId, "items.0": { $exists: true } },
+    { $set: { items: [] } },
+    { session },
+  );
+  return Boolean(clearedCart);
+};
+
 const PAYMENT_CURRENCY = "INR";
 
-// The amount is always computed on the server: from the user's cart (with
-// the coupon) at checkout, or from the stored total when retrying a failed
-// order's payment. A client-sent amount is ignored.
 const createRazorpayOrder = async (req, res) => {
+  let session;
   try {
     const userId = req.user.id;
-    const { orderId, couponCode } = req.body;
+    const { orderId, couponCode, shippingAddress } = req.body;
     const notes = { userId: String(userId) };
     let rupees;
+    let checkout = null;
 
     if (orderId !== undefined && orderId !== null) {
       const order = mongoose.Types.ObjectId.isValid(orderId)
@@ -106,12 +107,20 @@ const createRazorpayOrder = async (req, res) => {
         });
       }
       rupees = priced.finalAmount;
+      if (shippingAddress) {
+        // The order's id is chosen now so the Razorpay order can name it.
+        checkout = { priced, orderId: new mongoose.Types.ObjectId() };
+        notes.orderId = String(checkout.orderId);
+      }
     }
 
-    if (!Number.isFinite(rupees) || rupees <= 0) {
+    if (!Number.isFinite(rupees) || toPaise(rupees) <= 0) {
       return res.status(HTTP_STATUS.BAD_REQUEST).json({
         success: false,
-        error: PAYMENT_MESSAGES.INVALID_AMOUNT,
+        error:
+          Number.isFinite(rupees) && isZeroAmount(rupees)
+            ? PAYMENT_MESSAGES.NOT_REQUIRED
+            : PAYMENT_MESSAGES.INVALID_AMOUNT,
       });
     }
 
@@ -122,11 +131,72 @@ const createRazorpayOrder = async (req, res) => {
       notes,
     };
 
+    let orderData = null;
+    if (checkout) {
+      const { priced } = checkout;
+      orderData = {
+        _id: checkout.orderId,
+        userId,
+        products: priced.items,
+        shippingAddress,
+        paymentMethod: "RazorpayX",
+        totalAmount: priced.totalAmount,
+        coupon: priced.coupon,
+        discountAmount: priced.discountAmount,
+        finalAmount: priced.finalAmount,
+        orderDate: new Date(),
+        orderStatus: "Payment Failed",
+        paymentStatus: "Failed",
+      };
+      // Reject an incomplete address before anything is created.
+      try {
+        await new Order(orderData).validate();
+      } catch {
+        return res.status(HTTP_STATUS.BAD_REQUEST).json({
+          success: false,
+          error: COMMON_MESSAGES.ALL_FIELDS_REQUIRED_WITH_PERIOD,
+        });
+      }
+    }
+
     const order = await razorpay.orders.create(options);
 
-    res.status(HTTP_STATUS.OK).json({
+    if (!checkout) {
+      return res.status(HTTP_STATUS.OK).json({
+        success: true,
+        order,
+      });
+    }
+
+    orderData.razorpay = { orderId: order.id };
+    orderData.orderNumber = await generateOrderNumber(orderData.orderDate);
+    const { orderNumber } = orderData;
+    let businessError = null;
+    session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        businessError = null;
+        // A fresh document per attempt, in case the transaction is retried.
+        await new Order(orderData).save({ session });
+
+        if (!(await clearCheckedOutCart(userId, session))) {
+          businessError = ORDER_MESSAGES.CART_ALREADY_CHECKED_OUT;
+          throw new Error(businessError);
+        }
+      });
+    } catch (error) {
+      if (!businessError) throw error;
+      return res.status(HTTP_STATUS.BAD_REQUEST).json({
+        success: false,
+        error: businessError,
+      });
+    }
+
+    return res.status(HTTP_STATUS.OK).json({
       success: true,
       order,
+      orderId: checkout.orderId,
+      orderNumber,
     });
   } catch (error) {
     console.error("Razorpay order creation error:", error);
@@ -134,15 +204,11 @@ const createRazorpayOrder = async (req, res) => {
       success: false,
       error: PAYMENT_MESSAGES.INITIALIZATION_FAILED,
     });
+  } finally {
+    if (session) await session.endSession();
   }
 };
 
-// Confirms a Razorpay payment on the server before an order is treated as
-// paid: the signature proves Razorpay issued the payment for that Razorpay
-// order, and the Razorpay order itself (fetched from Razorpay) must be in INR,
-// for exactly the expected amount, created for this user (and this order when
-// retrying), and not already attached to another paid order.
-// Returns null when the payment is confirmed, otherwise an error message.
 const confirmRazorpayPayment = async ({
   razorpayOrderId,
   razorpayPaymentId,
@@ -161,7 +227,10 @@ const confirmRazorpayPayment = async ({
     .digest("hex");
   if (
     expectedSignature.length !== razorpaySignature.length ||
-    !crypto.timingSafeEqual(Buffer.from(expectedSignature), Buffer.from(razorpaySignature))
+    !crypto.timingSafeEqual(
+      Buffer.from(expectedSignature),
+      Buffer.from(razorpaySignature),
+    )
   ) {
     return PAYMENT_MESSAGES.NOT_VERIFIED;
   }
@@ -192,15 +261,14 @@ const confirmRazorpayPayment = async ({
   return null;
 };
 
-// Checks a Razorpay payment signature for the client. It never changes an
-// order: orders are only marked paid by place-order and by the failed-payment
-// retry, which also confirm the amount, user and order with Razorpay.
 const verifyRazorpayPayment = async (req, res) => {
   try {
     const { razorpay_order_id, razorpay_payment_id, razorpay_signature } =
       req.body;
     const fields = [razorpay_order_id, razorpay_payment_id, razorpay_signature];
-    if (!fields.every((value) => typeof value === "string" && value.length > 0)) {
+    if (
+      !fields.every((value) => typeof value === "string" && value.length > 0)
+    ) {
       return res.status(HTTP_STATUS.BAD_REQUEST).json({
         success: false,
         error: PAYMENT_MESSAGES.VERIFICATION_FAILED,
@@ -213,7 +281,10 @@ const verifyRazorpayPayment = async (req, res) => {
       .digest("hex");
     const isAuthentic =
       expectedSignature.length === razorpay_signature.length &&
-      crypto.timingSafeEqual(Buffer.from(expectedSignature), Buffer.from(razorpay_signature));
+      crypto.timingSafeEqual(
+        Buffer.from(expectedSignature),
+        Buffer.from(razorpay_signature),
+      );
 
     if (!isAuthentic) {
       return res.status(HTTP_STATUS.BAD_REQUEST).json({
@@ -235,75 +306,85 @@ const verifyRazorpayPayment = async (req, res) => {
   }
 };
 
-// Razorpay webhook. A payment.captured event only completes a payment-failed
-// order's retry payment: the Razorpay order must name that order and its
-// user, and the captured amount must equal the order total. Checkout payments
-// are completed by place-order itself. Completion is guarded, so replays and
-// races with the retry endpoint complete an order at most once.
 const handleRazorpayWebhook = async (req, res) => {
+  const signature = req.headers["x-razorpay-signature"];
+  const rawBody = req.body; // Buffer, from express.raw() on this route only
+
+  if (!signature || !process.env.RAZORPAY_WEBHOOK_SECRET) {
+    // No signature header, or the server isn't configured with a
+    // webhook secret — never process, never leak why to the caller.
+    return res.status(HTTP_STATUS.BAD_REQUEST).json({ status: "invalid" });
+  }
+
+  let event;
   try {
-    const signature = req.headers["x-razorpay-signature"];
-    const rawBody = req.body; // Buffer, from express.raw() on this route only
-
-    if (!signature || !process.env.RAZORPAY_WEBHOOK_SECRET) {
-      // No signature header, or the server isn't configured with a
-      // webhook secret — never process, never leak why to the caller.
-      return res.status(HTTP_STATUS.BAD_REQUEST).json({ status: "invalid" });
-    }
-
+    const body = rawBody.toString();
     const isAuthentic = Razorpay.validateWebhookSignature(
-      rawBody.toString(),
+      body,
       signature,
       process.env.RAZORPAY_WEBHOOK_SECRET,
     );
-
     if (!isAuthentic) {
       console.error("Razorpay webhook: signature verification failed");
       return res
         .status(HTTP_STATUS.BAD_REQUEST)
         .json({ status: "invalid signature" });
     }
+    event = JSON.parse(body);
+  } catch (error) {
+    console.error("Razorpay webhook: unreadable request:", error.message);
+    return res.status(HTTP_STATUS.BAD_REQUEST).json({ status: "invalid" });
+  }
 
-    const event = JSON.parse(rawBody.toString());
-
-    if (event.event === "payment.captured") {
-      const payment = event.payload?.payment?.entity;
-      if (payment?.order_id && payment?.id) {
-        const razorpayOrder = await razorpay.orders.fetch(payment.order_id);
-        const orderId = razorpayOrder?.notes?.orderId;
-        const order =
-          orderId && mongoose.Types.ObjectId.isValid(orderId)
-            ? await Order.findById(orderId)
-            : null;
-        const expectedPaise = order ? toPaise(order.finalAmount) : null;
-
-        if (
-          order &&
-          String(razorpayOrder.notes?.userId) === String(order.userId) &&
-          payment.currency === PAYMENT_CURRENCY &&
-          Number(payment.amount) === expectedPaise &&
-          Number(razorpayOrder.amount) === expectedPaise
-        ) {
-          await completeFailedOrderPayment(order, {
-            orderId: payment.order_id,
-            paymentId: payment.id,
-          });
-        } else {
-          // Checkout payments are completed by place-order itself. A capture
-          // with no paid order (e.g. the browser failed after paying) is only
-          // logged for manual follow-up in the Razorpay dashboard.
-          console.log(
-            `Razorpay webhook: payment ${payment.id} (order ${payment.order_id}) is not a retry for an order; nothing updated.`,
-          );
-        }
-      }
-    }
-
+  try {
+    await processRazorpayEvent(event);
     return res.status(HTTP_STATUS.OK).json({ status: "ok" });
   } catch (error) {
-    console.error("Razorpay webhook processing error:", error.message);
-    return res.status(HTTP_STATUS.OK).json({ status: "error acknowledged" });
+    console.error(
+      "Razorpay webhook processing error (will be retried):",
+      error.message,
+    );
+    return res
+      .status(HTTP_STATUS.INTERNAL_SERVER_ERROR)
+      .json({ status: "error" });
   }
+};
+
+// Handles a verified webhook event. Throws on failures worth retrying.
+const processRazorpayEvent = async (event) => {
+  if (event?.event !== "payment.captured") return;
+
+  const payment = event.payload?.payment?.entity;
+  if (!payment?.order_id || !payment?.id) return;
+
+  const razorpayOrder = await razorpay.orders.fetch(payment.order_id);
+  const orderId = razorpayOrder?.notes?.orderId;
+  const order =
+    orderId && mongoose.Types.ObjectId.isValid(orderId)
+      ? await Order.findById(orderId)
+      : null;
+  const expectedPaise = order ? toPaise(order.finalAmount) : null;
+
+  if (
+    order &&
+    String(razorpayOrder.notes?.userId) === String(order.userId) &&
+    payment.currency === PAYMENT_CURRENCY &&
+    Number(payment.amount) === expectedPaise &&
+    Number(razorpayOrder.amount) === expectedPaise
+  ) {
+    const outcome = await completeFailedOrderPayment(order, {
+      orderId: payment.order_id,
+      paymentId: payment.id,
+    });
+    console.log(
+      `Razorpay webhook: payment ${payment.id} for order ${order._id}: ${outcome}.`,
+    );
+    return;
+  }
+
+  console.log(
+    `Razorpay webhook: payment ${payment.id} (order ${payment.order_id}) is not for an awaiting-payment order; nothing updated.`,
+  );
 };
 
 const placeOrder = async (req, res) => {
@@ -315,8 +396,7 @@ const placeOrder = async (req, res) => {
     session = await mongoose.startSession();
 
     const userId = req.user.id;
-    // Products, prices and totals come from the user's cart and the database;
-    // any products/prices/totals in the request body are ignored.
+
     const {
       shippingAddress,
       paymentMethod,
@@ -332,7 +412,11 @@ const placeOrder = async (req, res) => {
         .status(HTTP_STATUS.BAD_REQUEST)
         .json({ message: COMMON_MESSAGES.ALL_FIELDS_REQUIRED_WITH_PERIOD });
     }
-    if (!["Cash on Delivery", "RazorpayX"].includes(paymentMethod)) {
+    if (
+      !["Cash on Delivery", "RazorpayX", NO_PAYMENT_REQUIRED].includes(
+        paymentMethod,
+      )
+    ) {
       return res
         .status(HTTP_STATUS.BAD_REQUEST)
         .json({ message: ORDER_MESSAGES.INVALID_PAYMENT_METHOD });
@@ -347,10 +431,30 @@ const placeOrder = async (req, res) => {
 
     const priced = await priceCartForCheckout({ userId, couponCode });
     if (priced.error) {
-      return res.status(HTTP_STATUS.BAD_REQUEST).json({ message: priced.error });
+      return res
+        .status(HTTP_STATUS.BAD_REQUEST)
+        .json({ message: priced.error });
     }
 
-    if (paymentMethod === "Cash on Delivery" && !priced.codAllowed) {
+    const isFreeOrder = isZeroAmount(priced.finalAmount);
+    if (isFreeOrder && paymentMethod === "RazorpayX") {
+      return res
+        .status(HTTP_STATUS.BAD_REQUEST)
+        .json({ message: PAYMENT_MESSAGES.NOT_REQUIRED });
+    }
+    if (!isFreeOrder && paymentMethod === NO_PAYMENT_REQUIRED) {
+      return res
+        .status(HTTP_STATUS.BAD_REQUEST)
+        .json({ message: PAYMENT_MESSAGES.REQUIRED });
+    }
+
+    // The COD limit is about collecting cash, so it does not apply when
+    // nothing is collected.
+    if (
+      !isFreeOrder &&
+      paymentMethod === "Cash on Delivery" &&
+      !priced.codAllowed
+    ) {
       return res
         .status(HTTP_STATUS.BAD_REQUEST)
         .json({ message: ORDER_MESSAGES.COD_NOT_AVAILABLE });
@@ -366,9 +470,14 @@ const placeOrder = async (req, res) => {
         userId,
       });
       if (paymentError) {
-        return res.status(HTTP_STATUS.BAD_REQUEST).json({ message: paymentError });
+        return res
+          .status(HTTP_STATUS.BAD_REQUEST)
+          .json({ message: paymentError });
       }
     }
+
+    const orderDate = new Date();
+    const orderNumber = await generateOrderNumber(orderDate);
 
     await session.withTransaction(async () => {
       if (!isPaymentFailedOrder) {
@@ -380,19 +489,21 @@ const placeOrder = async (req, res) => {
       }
 
       const orderData = {
+        orderNumber,
         userId,
         products: priced.items,
         shippingAddress,
-        paymentMethod,
+        // Nothing payable means nothing to collect: the order is settled.
+        paymentMethod: isFreeOrder ? NO_PAYMENT_REQUIRED : paymentMethod,
         totalAmount: priced.totalAmount,
         coupon: priced.coupon,
         discountAmount: priced.discountAmount,
         finalAmount: priced.finalAmount,
-        orderDate: new Date(),
+        orderDate,
         orderStatus: isPaymentFailedOrder ? "Payment Failed" : "Processing",
         paymentStatus: isPaymentFailedOrder
           ? "Failed"
-          : paymentMethod === "RazorpayX"
+          : isFreeOrder || paymentMethod === "RazorpayX"
             ? "Completed"
             : "Pending",
       };
@@ -410,19 +521,13 @@ const placeOrder = async (req, res) => {
       newOrder = new Order(orderData);
       await newOrder.save({ session });
 
-      // Clear the cart for successful orders (stock was reserved above). Only
-      // a non-empty cart can be checked out, so a repeated or concurrent
-      // submission of the same cart cannot create a second order.
-      if (!isPaymentFailedOrder) {
-        const clearedCart = await Cart.findOneAndUpdate(
-          { userId: userId, "items.0": { $exists: true } },
-          { $set: { items: [] } },
-          { session },
-        );
-        if (!clearedCart) {
-          businessError = ORDER_MESSAGES.CART_ALREADY_CHECKED_OUT;
-          throw new Error(businessError);
-        }
+      // Clear the cart for successful orders (stock was reserved above).
+      if (
+        !isPaymentFailedOrder &&
+        !(await clearCheckedOutCart(userId, session))
+      ) {
+        businessError = ORDER_MESSAGES.CART_ALREADY_CHECKED_OUT;
+        throw new Error(businessError);
       }
     });
 
@@ -470,9 +575,17 @@ const placeWalletOrder = async (req, res) => {
 
     const priced = await priceCartForCheckout({ userId, couponCode });
     if (priced.error) {
-      return res.status(HTTP_STATUS.BAD_REQUEST).json({ message: priced.error });
+      return res
+        .status(HTTP_STATUS.BAD_REQUEST)
+        .json({ message: priced.error });
     }
     const { finalAmount } = priced;
+    // A ₹0 order is placed without touching the wallet: no debit and no
+    // zero-value wallet transaction.
+    const isFreeOrder = isZeroAmount(finalAmount);
+
+    const orderDate = new Date();
+    const orderNumber = await generateOrderNumber(orderDate);
 
     await session.withTransaction(async () => {
       const stockError = await reserveStockForItems(priced.items, session);
@@ -481,39 +594,42 @@ const placeWalletOrder = async (req, res) => {
         throw new Error(stockError);
       }
 
-      const updatedWallet = await Wallet.findOneAndUpdate(
-        { userId, balance: { $gte: finalAmount } },
-        {
-          $inc: { balance: -finalAmount },
-          $push: {
-            transactions: {
-              transaction_id: new mongoose.Types.ObjectId().toString(),
-              type: "wallet",
-              amount: finalAmount,
-              description: "Order payment using wallet",
-              status: "completed",
+      if (!isFreeOrder) {
+        const updatedWallet = await Wallet.findOneAndUpdate(
+          { userId, balance: { $gte: finalAmount } },
+          {
+            $inc: { balance: -finalAmount },
+            $push: {
+              transactions: {
+                transaction_id: new mongoose.Types.ObjectId().toString(),
+                type: "wallet",
+                amount: finalAmount,
+                description: "Order payment using wallet",
+                status: "completed",
+              },
             },
           },
-        },
-        { new: true, session },
-      );
+          { new: true, session },
+        );
 
-      if (!updatedWallet) {
-        businessError = WALLET_MESSAGES.INSUFFICIENT_BALANCE;
-        throw new Error(businessError);
+        if (!updatedWallet) {
+          businessError = WALLET_MESSAGES.INSUFFICIENT_BALANCE;
+          throw new Error(businessError);
+        }
       }
 
       // Create order
       const orderData = {
+        orderNumber,
         userId,
         products: priced.items,
         shippingAddress,
-        paymentMethod: "Wallet",
+        paymentMethod: isFreeOrder ? NO_PAYMENT_REQUIRED : "Wallet",
         totalAmount: priced.totalAmount,
         coupon: priced.coupon,
         discountAmount: priced.discountAmount,
         finalAmount,
-        orderDate: new Date(),
+        orderDate,
         orderStatus: "Processing",
         paymentStatus: "Completed",
       };
@@ -522,20 +638,18 @@ const placeWalletOrder = async (req, res) => {
       await newOrder.save({ session });
 
       // Clear cart; a cart that was already checked out cannot be paid twice
-      const clearedCart = await Cart.findOneAndUpdate(
-        { userId, "items.0": { $exists: true } },
-        { $set: { items: [] } },
-        { session },
-      );
-      if (!clearedCart) {
+      if (!(await clearCheckedOutCart(userId, session))) {
         businessError = ORDER_MESSAGES.CART_ALREADY_CHECKED_OUT;
         throw new Error(businessError);
       }
     });
 
     return res.status(HTTP_STATUS.CREATED).json({
-      message: ORDER_MESSAGES.PLACED_WITH_WALLET,
+      message: isFreeOrder
+        ? ORDER_MESSAGES.PLACED
+        : ORDER_MESSAGES.PLACED_WITH_WALLET,
       orderId: newOrder._id,
+      orderNumber: newOrder.orderNumber,
     });
   } catch (error) {
     if (businessError) {
@@ -622,10 +736,6 @@ const RETURN_REASONS = [
   "Other",
 ];
 
-// Status moves an admin may make. Cancelled and Returned are final, so the
-// stock restore and refund tied to them cannot be repeated by reopening an
-// order; a payment-failed order (no stock reserved, nothing paid) can only
-// be cancelled.
 const ADMIN_TRANSITIONS = {
   Processing: ["Confirmed", "Shipped", "Delivered", "Cancelled"],
   Confirmed: ["Shipped", "Delivered", "Cancelled"],
@@ -699,49 +809,30 @@ const returnOrderStatusUpdate = async (req, res) => {
       });
     }
 
-    // Only one request can move the order from Delivered to Returned, and the
-    // refund follows that move, so it cannot be paid twice.
-    const updatedOrder = await Order.findOneAndUpdate(
-      { _id: orderDetails._id, userId, orderStatus: "Delivered" },
-      {
-        $set: {
-          orderStatus: "Returned",
-          returnDetails: {
-            reason: returnReason,
-            description: returnDescription,
-            returnDate: new Date(),
-          },
+    const { before, after, wallet } = await reverseOrder({
+      filter: { _id: orderDetails._id, userId, orderStatus: "Delivered" },
+      set: {
+        orderStatus: "Returned",
+        returnDetails: {
+          reason: returnReason,
+          description: returnDescription,
+          returnDate: new Date(),
         },
       },
-      { new: true, runValidators: true },
-    );
-    if (!updatedOrder) {
+      restoreStock: () => false,
+      refund: (order) => order.paymentStatus === "Completed",
+      runValidators: true,
+    });
+    if (!before) {
       return res.status(HTTP_STATUS.BAD_REQUEST).json({
         message: RETURN_MESSAGES.ONLY_DELIVERED_RETURNABLE,
       });
     }
 
-    // Process refund if payment is completed
-    if (updatedOrder.paymentStatus === "Completed") {
-      try {
-        const { wallet } = await processRefund(updatedOrder);
-        return res.status(HTTP_STATUS.OK).json({
-          message: RETURN_MESSAGES.PROCESSED,
-          order: updatedOrder,
-          wallet: walletSummary(wallet),
-        });
-      } catch (refundError) {
-        console.error("Refund processing failed:", refundError);
-        return res.status(HTTP_STATUS.INTERNAL_SERVER_ERROR).json({
-          message: RETURN_MESSAGES.REFUND_FAILED,
-          error: refundError.message,
-        });
-      }
-    }
-
     return res.status(HTTP_STATUS.OK).json({
       message: RETURN_MESSAGES.PROCESSED,
-      order: updatedOrder,
+      order: after,
+      ...(wallet ? { wallet: walletSummary(wallet) } : {}),
     });
   } catch (error) {
     console.error("Error processing return:", error);
@@ -780,9 +871,6 @@ const orderStatusUpdate = async (req, res) => {
         .json({ message: ORDER_MESSAGES.NOT_FOUND });
     }
 
-    // Customers can only cancel their order, or complete a failed payment
-    // (which is verified with Razorpay). Every other transition - including
-    // marking an order delivered, returned or paid - is for admins only.
     if (!isAdminCaller) {
       if (status === "Processing") {
         return retryOrderPayment(req, res, orderDetails);
@@ -814,19 +902,27 @@ const orderStatusUpdate = async (req, res) => {
       !(ADMIN_TRANSITIONS[orderDetails.orderStatus] || []).includes(status)
     ) {
       return res.status(HTTP_STATUS.BAD_REQUEST).json({
-        message: ORDER_MESSAGES.invalidTransition(orderDetails.orderStatus, status),
+        message: ORDER_MESSAGES.invalidTransition(
+          orderDetails.orderStatus,
+          status,
+        ),
       });
     }
 
-    // Handle Cancellation: one atomic move to Cancelled; the stock restore and
-    // refund follow that move, so concurrent or repeated requests cannot
-    // repeat them. `before` is the order as it was just before cancelling.
     if (status === "Cancelled") {
-      const before = await Order.findOneAndUpdate(
-        { _id: orderDetails._id, orderStatus: { $in: CANCELLABLE_STATUSES } },
-        { $set: { orderStatus: "Cancelled" } },
-        { new: false },
-      );
+      const { before, after, wallet } = await reverseOrder({
+        filter: {
+          _id: orderDetails._id,
+          orderStatus: { $in: CANCELLABLE_STATUSES },
+        },
+        set: { orderStatus: "Cancelled" },
+        // A payment-failed order never reserved any stock.
+        restoreStock: (order) => order.orderStatus !== "Payment Failed",
+        // Refund anything already paid (online or wallet) to the wallet.
+        refund: (order) =>
+          ["RazorpayX", "Wallet"].includes(order.paymentMethod) &&
+          order.paymentStatus === "Completed",
+      });
       if (!before) {
         const current = await Order.findById(orderDetails._id);
         return res.status(HTTP_STATUS.BAD_REQUEST).json({
@@ -834,70 +930,42 @@ const orderStatusUpdate = async (req, res) => {
         });
       }
 
-      // Restore stock only if it was taken: a payment-failed order never
-      // reserved any.
-      if (before.orderStatus !== "Payment Failed") {
-        await releaseStockForItems(before.products);
-      }
-
-      // Refund anything already paid (online or wallet) to the wallet
-      let wallet = null;
-      if (
-        ["RazorpayX", "Wallet"].includes(before.paymentMethod) &&
-        before.paymentStatus === "Completed"
-      ) {
-        ({ wallet } = await processRefund(before));
-      }
-
       return res.status(HTTP_STATUS.OK).json({
         message: ORDER_MESSAGES.STATUS_UPDATED,
-        updateOrder: await Order.findById(orderDetails._id),
+        updateOrder: after,
         ...(wallet ? { wallet: walletSummary(wallet) } : {}),
       });
     }
 
-    // Handle Returns (admin): one atomic move from Delivered to Returned,
-    // then restore stock and refund once. Return details are required by the
-    // order schema, so they are filled in if the customer did not give any.
     if (status === "Returned") {
-      const before = await Order.findOneAndUpdate(
-        { _id: orderDetails._id, orderStatus: "Delivered" },
-        {
-          $set: {
-            orderStatus: "Returned",
-            returnDetails: {
-              reason: orderDetails.returnDetails?.reason || "Other",
-              description:
-                orderDetails.returnDetails?.description ||
-                "Marked as returned by admin",
-              returnDate: orderDetails.returnDetails?.returnDate || new Date(),
-            },
+      const { before, after, wallet } = await reverseOrder({
+        filter: { _id: orderDetails._id, orderStatus: "Delivered" },
+        set: {
+          orderStatus: "Returned",
+          returnDetails: {
+            reason: orderDetails.returnDetails?.reason || "Other",
+            description:
+              orderDetails.returnDetails?.description ||
+              "Marked as returned by admin",
+            returnDate: orderDetails.returnDetails?.returnDate || new Date(),
           },
         },
-        { new: false },
-      );
+        restoreStock: () => true,
+        refund: (order) => order.paymentStatus === "Completed",
+      });
       if (!before) {
         return res.status(HTTP_STATUS.BAD_REQUEST).json({
           message: RETURN_MESSAGES.ONLY_DELIVERED_RETURNABLE,
         });
       }
 
-      await releaseStockForItems(before.products);
-
-      let wallet = null;
-      if (before.paymentStatus === "Completed") {
-        ({ wallet } = await processRefund(before));
-      }
-
       return res.status(HTTP_STATUS.OK).json({
         message: ORDER_MESSAGES.STATUS_UPDATED,
-        updateOrder: await Order.findById(orderDetails._id),
+        updateOrder: after,
         ...(wallet ? { wallet: walletSummary(wallet) } : {}),
       });
     }
 
-    // Other admin moves apply only if the order is still in the status that
-    // was checked, so concurrent updates cannot skip or repeat a step.
     const updates = { orderStatus: status };
     if (status === "Delivered") {
       updates.paymentStatus = "Completed";
@@ -909,7 +977,10 @@ const orderStatusUpdate = async (req, res) => {
     );
     if (!updateOrder) {
       return res.status(HTTP_STATUS.CONFLICT).json({
-        message: ORDER_MESSAGES.invalidTransition(orderDetails.orderStatus, status),
+        message: ORDER_MESSAGES.invalidTransition(
+          orderDetails.orderStatus,
+          status,
+        ),
       });
     }
 
@@ -925,27 +996,63 @@ const orderStatusUpdate = async (req, res) => {
   }
 };
 
-// Completes a payment-failed order whose retry payment has been confirmed.
-// Marking it paid and reserving its stock happen in one transaction that only
-// applies while the order is still unpaid, so a payment confirmed twice
-// (concurrent requests, webhook replays, webhook + retry endpoint) completes
-// it once. If the stock is gone, the order is cancelled and the payment
-// refunded to the wallet - also at most once.
-// Returns "completed", "refunded" or "already".
+const runInTransaction = async (work) => {
+  const session = await mongoose.startSession();
+  try {
+    let result;
+    await session.withTransaction(async () => {
+      result = await work(session);
+    });
+    return result;
+  } finally {
+    await session.endSession();
+  }
+};
+
+const reverseOrder = async ({
+  filter,
+  set,
+  restoreStock,
+  refund,
+  runValidators = false,
+}) => {
+  const current = await Order.findOne(filter).lean();
+  if (!current) return { before: null };
+  if (refund(current) && toPaise(current.finalAmount) > 0) {
+    await ensureWallet(current.userId);
+  }
+
+  return runInTransaction(async (session) => {
+    const before = await Order.findOneAndUpdate(
+      filter,
+      { $set: set },
+      { new: false, runValidators, session },
+    );
+    if (!before) return { before: null };
+
+    if (restoreStock(before)) {
+      await releaseStockForItems(before.products, session);
+    }
+    let wallet = null;
+    if (refund(before)) {
+      ({ wallet } = await processRefund(before, session));
+    }
+    const after = await Order.findById(before._id).session(session);
+    return { before, after, wallet };
+  });
+};
+
 const completeFailedOrderPayment = async (order, payment) => {
   const unpaid = {
     _id: order._id,
     paymentStatus: "Failed",
     orderStatus: "Payment Failed",
   };
-  let session;
+
   let stockError = null;
-  let completed = false;
   try {
-    session = await mongoose.startSession();
-    await session.withTransaction(async () => {
+    const completed = await runInTransaction(async (session) => {
       stockError = null;
-      completed = false;
       const paid = await Order.findOneAndUpdate(
         unpaid,
         {
@@ -957,46 +1064,60 @@ const completeFailedOrderPayment = async (order, payment) => {
         },
         { session, new: true },
       );
-      if (!paid) return; // already completed or cancelled
+      if (!paid) return false; // already settled
       stockError = await reserveStockForItems(paid.products, session);
       if (stockError) throw new Error(stockError);
-      completed = true;
+      return true;
     });
+    if (completed) return "completed";
   } catch (error) {
     if (!stockError) throw error;
-  } finally {
-    if (session) await session.endSession();
   }
 
-  if (completed) return "completed";
-  if (!stockError) return "already";
+  if (stockError) {
+    // Paid, but the items are gone: cancel and refund to the wallet, once.
+    await ensureWallet(order.userId);
+    const refunded = await runInTransaction(async (session) => {
+      const cancelled = await Order.findOneAndUpdate(
+        unpaid,
+        {
+          $set: {
+            paymentStatus: "Completed",
+            orderStatus: "Cancelled",
+            razorpay: payment,
+          },
+        },
+        { session, new: true },
+      );
+      if (!cancelled) return false;
+      await processRefund(cancelled, session);
+      return true;
+    });
+    if (refunded) return "refunded";
+  }
 
-  // Paid, but the items are gone: cancel and refund to the wallet, once.
-  const cancelled = await Order.findOneAndUpdate(
-    unpaid,
-    {
-      $set: {
-        paymentStatus: "Completed",
-        orderStatus: "Cancelled",
-        razorpay: payment,
-      },
-    },
-    { new: true },
-  );
-  if (!cancelled) return "already";
-  await processRefund(cancelled);
-  return "refunded";
+  // The order was settled by someone else meanwhile.
+  const current = await Order.findById(order._id).lean();
+  if (current?.razorpay?.paymentId === payment.paymentId) {
+    return current.orderStatus === "Cancelled" ? "refunded" : "already";
+  }
+  await refundUnattachedPayment({
+    userId: order.userId,
+    amount: order.finalAmount,
+    paymentId: payment.paymentId,
+  });
+  return "unattached";
 };
 
-// Customer completing a failed order's payment: the payment is confirmed with
-// Razorpay for this order's stored total, then the order is completed once.
 const retryOrderPayment = async (req, res, order) => {
-  if (order.orderStatus !== "Payment Failed" || order.paymentStatus !== "Failed") {
+  const { razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body;
+  const awaitingPayment =
+    order.orderStatus === "Payment Failed" && order.paymentStatus === "Failed";
+  if (!awaitingPayment && !razorpayPaymentId) {
     return res
       .status(HTTP_STATUS.BAD_REQUEST)
       .json({ message: ORDER_MESSAGES.RETRY_NOT_ALLOWED });
   }
-  const { razorpayOrderId, razorpayPaymentId, razorpaySignature } = req.body;
   const paymentError = await confirmRazorpayPayment({
     razorpayOrderId,
     razorpayPaymentId,
@@ -1014,15 +1135,15 @@ const retryOrderPayment = async (req, res, order) => {
     paymentId: razorpayPaymentId,
     signature: razorpaySignature,
   });
-  if (outcome === "already") {
-    return res
-      .status(HTTP_STATUS.BAD_REQUEST)
-      .json({ message: ORDER_MESSAGES.RETRY_NOT_ALLOWED });
-  }
   if (outcome === "refunded") {
     return res
       .status(HTTP_STATUS.CONFLICT)
       .json({ message: PAYMENT_MESSAGES.RETRY_OUT_OF_STOCK_REFUNDED });
+  }
+  if (outcome === "unattached") {
+    return res
+      .status(HTTP_STATUS.CONFLICT)
+      .json({ message: PAYMENT_MESSAGES.NOT_AWAITING_PAYMENT_REFUNDED });
   }
 
   return res.status(HTTP_STATUS.OK).json({
@@ -1031,9 +1152,6 @@ const retryOrderPayment = async (req, res, order) => {
   });
 };
 
-// Makes sure the user has a wallet. A wallet created here takes the user id
-// as its _id, so concurrent first-time refunds cannot create two wallets: the
-// second insert fails on the unique _id and the existing wallet is used.
 const ensureWallet = async (userId) => {
   try {
     await Wallet.updateOne(
@@ -1046,41 +1164,60 @@ const ensureWallet = async (userId) => {
   }
 };
 
-// Credits an order's refund to the user's wallet at most once: the credit and
-// its "Refund for order <id>" record are written in one update that only
-// applies while that record does not exist yet. Returns { wallet, refunded }.
-const processRefund = async (order) => {
-  const refundAmount = order.finalAmount;
-  const description = `Refund for order ${order._id}`;
-
-  await ensureWallet(order.userId);
+const creditWalletOnce = async ({
+  userId,
+  amount,
+  description,
+  session = null,
+}) => {
+  if (!(toPaise(amount) > 0)) {
+    return { wallet: null, refunded: false };
+  }
+  if (!session) await ensureWallet(userId);
 
   const credited = await Wallet.findOneAndUpdate(
     {
-      userId: order.userId,
+      userId,
       transactions: { $not: { $elemMatch: { description } } },
     },
     {
-      $inc: { balance: refundAmount },
+      $inc: { balance: amount },
       $push: {
         transactions: {
           transaction_id: new mongoose.Types.ObjectId().toString(),
           type: "refund",
-          amount: refundAmount,
+          amount,
           description,
           status: "completed",
           date: new Date(),
         },
       },
     },
-    { new: true },
+    { new: true, session },
   );
 
-  return {
-    wallet: credited || (await Wallet.findOne({ userId: order.userId })),
-    refunded: Boolean(credited),
-  };
+  const wallet =
+    credited || (await Wallet.findOne({ userId }).session(session));
+  if (!wallet) {
+    throw new Error(`Wallet not found for user ${userId}; refund not applied.`);
+  }
+  return { wallet, refunded: Boolean(credited) };
 };
+
+const processRefund = (order, session = null) =>
+  creditWalletOnce({
+    userId: order.userId,
+    amount: order.finalAmount,
+    description: `Refund for order ${order._id}`,
+    session,
+  });
+
+const refundUnattachedPayment = ({ userId, amount, paymentId }) =>
+  creditWalletOnce({
+    userId,
+    amount,
+    description: `Refund for Razorpay payment ${paymentId}`,
+  });
 
 const getallorders = async (req, res) => {
   try {

@@ -3,6 +3,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { Button } from '@/components/ui/button';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { toast } from 'react-hot-toast';
+import Swal from 'sweetalert2';
 import { ChevronLeft, ChevronRight, Eye } from 'lucide-react';
 import axiosInstance from '@/axios/adminAxios';
 import OrderDetailsSheet from './OrderDetailsSheet';
@@ -10,10 +11,12 @@ import {
   formatCurrency,
   formatDate,
   getCustomer,
+  getOrderNumber,
   itemCount,
   orderStatusClass,
   payableAmount,
   paymentStatusClass,
+  paymentStatusLabel,
 } from './orderFormat';
 
 const ORDERS_PER_PAGE = 10;
@@ -53,13 +56,34 @@ function OrderManagement() {
       fetchOrders(currentPage);
     }, [currentPage, fetchOrders]);
 
-    const handleStatusChange = async (orderId, newStatus, currentStatus) => {
-      if (newStatus === currentStatus) return;
+    // Confirms an admin cancellation. Cancelling cannot be undone: the server
+    // restores stock and refunds any amount already paid (once).
+    const confirmCancellation = async (order) => {
+      const result = await Swal.fire({
+        title: 'Cancel this order?',
+        text: `Order ${getOrderNumber(order)} will be cancelled. Its items go back into stock and any amount already paid is refunded to the customer's wallet. This cannot be undone.`,
+        icon: 'warning',
+        showCancelButton: true,
+        confirmButtonText: 'Yes, cancel order',
+        cancelButtonText: 'Go back',
+        confirmButtonColor: '#d33',
+        cancelButtonColor: '#3085d6',
+        focusCancel: true,
+      });
+      return result.isConfirmed;
+    };
+
+    const handleStatusChange = async (order, newStatus) => {
+      const orderId = order._id;
+      const currentStatus = order.orderStatus;
+      if (newStatus === currentStatus || isLoading) return;
 
       if (['Delivered', 'Cancelled', 'Payment Failed', 'Returned'].includes(currentStatus)) {
           toast.error(`Cannot change status of ${currentStatus} orders`);
           return;
       }
+
+      if (newStatus === 'Cancelled' && !(await confirmCancellation(order))) return;
 
       try {
           setIsLoading(true);
@@ -85,7 +109,12 @@ function OrderManagement() {
                         : order
                   )
               );
-              toast.success(`Order status updated to ${newStatus}`);
+              const refund = response.data.wallet?.lastTransaction?.amount;
+              toast.success(
+                refund
+                  ? `Order cancelled and ${formatCurrency(refund)} refunded to the customer's wallet`
+                  : `Order status updated to ${newStatus}`
+              );
           }
       } catch (error) {
           console.error('Error updating order status:', error);
@@ -113,7 +142,7 @@ function OrderManagement() {
     // status transitions are defined in exactly one place.
     const renderStatusSelect = (order, triggerClassName) => (
       <Select
-        onValueChange={(value) => handleStatusChange(order._id, value, order.orderStatus)}
+        onValueChange={(value) => handleStatusChange(order, value)}
         value={order.orderStatus}
         disabled={isLoading}
       >
@@ -175,6 +204,7 @@ function OrderManagement() {
               >
                 <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
+                    <p className="font-mono text-xs text-gray-500">{getOrderNumber(order)}</p>
                     <p className={`truncate font-medium ${customer.exists ? '' : 'italic text-gray-500'}`} title={customer.name}>
                       {customer.name}
                     </p>
@@ -211,8 +241,8 @@ function OrderManagement() {
                     <dt className="text-xs text-gray-500">Payment</dt>
                     <dd className="break-words">{order.paymentMethod}</dd>
                     <dd>
-                      <span className={`px-2 py-0.5 rounded-full text-xs ${paymentStatusClass(order.paymentStatus)}`}>
-                        {order.paymentStatus}
+                      <span className={`px-2 py-0.5 rounded-full text-xs ${paymentStatusClass(paymentStatusLabel(order))}`}>
+                        {paymentStatusLabel(order)}
                       </span>
                     </dd>
                   </div>
@@ -232,6 +262,7 @@ function OrderManagement() {
         <Table>
           <TableHeader>
             <TableRow>
+              <TableHead>Order</TableHead>
               <TableHead>Customer</TableHead>
               <TableHead>Date</TableHead>
               <TableHead className="text-right">Items</TableHead>
@@ -244,7 +275,7 @@ function OrderManagement() {
           <TableBody>
             {!isFetching && orders.length === 0 && (
               <TableRow>
-                <TableCell colSpan={7} className="py-10 text-center text-gray-500">
+                <TableCell colSpan={8} className="py-10 text-center text-gray-500">
                   No orders found.
                 </TableCell>
               </TableRow>
@@ -256,6 +287,7 @@ function OrderManagement() {
 
               return (
                 <TableRow key={order._id} className={isFetching ? 'opacity-60' : undefined}>
+                  <TableCell className="whitespace-nowrap font-mono text-xs">{getOrderNumber(order)}</TableCell>
                   <TableCell className="min-w-[160px] max-w-[240px]">
                     <p className={`truncate font-medium ${customer.exists ? '' : 'italic text-gray-500'}`} title={customer.name}>
                       {customer.name}
@@ -274,8 +306,8 @@ function OrderManagement() {
                   </TableCell>
                   <TableCell className="whitespace-nowrap">
                     <p className="text-sm">{order.paymentMethod}</p>
-                    <span className={`px-2 py-0.5 rounded-full text-xs ${paymentStatusClass(order.paymentStatus)}`}>
-                      {order.paymentStatus}
+                    <span className={`px-2 py-0.5 rounded-full text-xs ${paymentStatusClass(paymentStatusLabel(order))}`}>
+                      {paymentStatusLabel(order)}
                     </span>
                   </TableCell>
                   <TableCell className="whitespace-nowrap">

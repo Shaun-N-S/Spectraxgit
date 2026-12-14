@@ -6,7 +6,12 @@ import { Label } from "@/components/ui/label";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Textarea } from "@/components/ui/textarea";
 import { toast } from "react-hot-toast";
-import { formatCurrency, getActiveOfferPercent } from "@/lib/utils";
+import {
+  formatCurrency,
+  getActiveOfferPercent,
+  isZeroAmount,
+  NO_PAYMENT_REQUIRED,
+} from "@/lib/utils";
 import { Separator } from "@/components/ui/separator";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import {
@@ -62,6 +67,8 @@ const CheckoutPage = () => {
   const [couponError, setCouponError] = useState("");
   const [isApplyingCoupon, setIsApplyingCoupon] = useState(false);
   const [paymentMethod, setPaymentMethod] = useState("cod");
+  const [isPlacingFreeOrder, setIsPlacingFreeOrder] = useState(false);
+  const [isStartingPayment, setIsStartingPayment] = useState(false);
 
   const navigate = useNavigate();
 
@@ -395,6 +402,72 @@ const CheckoutPage = () => {
     }
   };
 
+  // ₹0 checkout: nothing is charged, so Razorpay, the wallet and the COD limit
+  // are all skipped. The server prices the cart itself and refuses the order
+  // if anything is actually payable.
+  const handleFreeOrder = async () => {
+    if (isPlacingFreeOrder) return;
+
+    if (!selectedAddress) {
+      toast.error("Please select a delivery address.");
+      return;
+    }
+
+    if (!cartItems.length) {
+      toast.error("Your cart is empty");
+      return;
+    }
+
+    const outOfStockItem = cartItems.find(
+      (item) => item.quantity > item.variant?.availableQuantity,
+    );
+    if (outOfStockItem) {
+      toast.error(
+        `Stock unavailable for "${outOfStockItem.name}". Available: ${outOfStockItem.variant?.availableQuantity}`,
+      );
+      return;
+    }
+
+    const selectedAddressDetails = addresses.find(
+      (addr) => addr._id === selectedAddress,
+    );
+    if (!selectedAddressDetails) {
+      toast.error("Selected address not found");
+      return;
+    }
+
+    try {
+      setIsPlacingFreeOrder(true);
+      const response = await axiosInstance.post("/place-order", {
+        shippingAddress: {
+          address: selectedAddressDetails.address,
+          city: selectedAddressDetails.city,
+          state: selectedAddressDetails.state,
+          country: selectedAddressDetails.country,
+          pinCode: selectedAddressDetails.pinCode,
+        },
+        paymentMethod: NO_PAYMENT_REQUIRED,
+        couponCode: appliedCoupon ? appliedCoupon.name : null,
+      });
+
+      const orderId = response.data?.order?._id;
+      if (orderId) {
+        toast.success("Order placed successfully!");
+        navigate(`/orderSuccessful/${orderId}`, { state: { orderId } });
+      } else {
+        toast.error("Order ID not found. Please try again.");
+      }
+    } catch (error) {
+      console.error("Error placing order:", error);
+      toast.error(
+        error.response?.data?.message ||
+          "Failed to place order. Please try again.",
+      );
+    } finally {
+      setIsPlacingFreeOrder(false);
+    }
+  };
+
   const handleWalletPayment = async () => {
     if (!selectedAddress) {
       toast.error("Please select a delivery address.");
@@ -512,20 +585,40 @@ const CheckoutPage = () => {
       return;
     }
 
+    const selectedAddressDetails = addresses.find(
+      (addr) => addr._id === selectedAddress,
+    );
+    if (!selectedAddressDetails) {
+      toast.error("Selected address not found");
+      return;
+    }
+
+    if (isStartingPayment) return;
+    setIsStartingPayment(true);
+
     const res = await loadRazorpay();
     if (!res) {
       toast.error("Razorpay SDK failed to load");
+      setIsStartingPayment(false);
       return;
     }
 
     try {
-      // Create Razorpay order
-      // The server computes the amount from the cart and coupon
+      // The server prices the cart, creates the order (awaiting payment, cart
+      // cleared) and its Razorpay order. From here on the order exists, so a
+      // payment always has an order to complete - here, or via the webhook
+      // if this page is closed.
       const orderResponse = await axiosInstance.post("/create-razorpay-order", {
-        amount: calculateFinalPrice(),
         couponCode: appliedCoupon?.name,
-        currency: "INR",
+        shippingAddress: {
+          address: selectedAddressDetails.address,
+          city: selectedAddressDetails.city,
+          state: selectedAddressDetails.state,
+          country: selectedAddressDetails.country,
+          pinCode: selectedAddressDetails.pinCode,
+        },
       });
+      const orderId = orderResponse.data.orderId;
 
       const options = {
         key: RAZORPAY_KEY_ID,
@@ -536,43 +629,22 @@ const CheckoutPage = () => {
         order_id: orderResponse.data.order.id,
         handler: async function (response) {
           try {
-            // Verify payment
-            await axiosInstance.post("/verify-payment", {
-              razorpay_payment_id: response.razorpay_payment_id,
-              razorpay_order_id: response.razorpay_order_id,
-              razorpay_signature: response.razorpay_signature,
-            });
-
-            // Place order with "Completed" status
-            const orderData = {
-              userId,
-              products: cartItems,
-              shippingAddress: addresses.find(
-                (addr) => addr._id === selectedAddress,
-              ),
-              paymentMethod: "RazorpayX",
-              couponCode: appliedCoupon?.name,
-              totalAmount: priceDetails.total,
-              finalAmount: calculateFinalPrice(),
+            // The server verifies the payment against the order's stored
+            // amount and completes the order (the same step as a retry).
+            await axiosInstance.post(`/order/status/${orderId}`, {
+              status: "Processing",
               razorpayOrderId: response.razorpay_order_id,
               razorpayPaymentId: response.razorpay_payment_id,
               razorpaySignature: response.razorpay_signature,
-              status: "Completed",
-            };
-
-            const orderResponse = await axiosInstance.post(
-              "/place-order",
-              orderData,
-            );
-
-            if (orderResponse.data?.order?._id) {
-              navigate(`/orderSuccessful/${orderResponse.data.order._id}`, {
-                state: { orderId: orderResponse.data.order._id },
-              });
-            }
+            });
+            navigate(`/orderSuccessful/${orderId}`, { state: { orderId } });
           } catch (error) {
-            console.error("Error processing payment:", error);
-            toast.error("Payment failed. Please try again.");
+            console.error("Error confirming payment:", error);
+            toast.error(
+              error.response?.data?.message ||
+                "We could not confirm your payment yet. Your order will be updated automatically once it is confirmed.",
+            );
+            navigate("/Account");
           }
         },
         prefill: {
@@ -583,39 +655,16 @@ const CheckoutPage = () => {
           color: "#10B981",
         },
         modal: {
-          ondismiss: async () => {
-            // Handle payment failure
-            const orderData = {
-              userId,
-              products: cartItems,
-              shippingAddress: addresses.find(
-                (addr) => addr._id === selectedAddress,
-              ),
-              paymentMethod: "RazorpayX",
-              couponCode: appliedCoupon?.name,
-              totalAmount: priceDetails.total,
-              finalAmount: calculateFinalPrice(),
-              razorpayOrderId: orderResponse.data.order.id,
-              status: "Payment Failed",
-            };
-
-            try {
-              const failedOrderResponse = await axiosInstance.post(
-                "/place-order",
-                orderData,
-              );
-              if (failedOrderResponse.data?.order?._id) {
-                navigate(`/Payment Failed`, {
-                  state: {
-                    orderId: failedOrderResponse.data.order._id,
-                    message: "Payment failed, but your order has been placed.",
-                  },
-                });
-              }
-            } catch (error) {
-              console.error("Error placing order with failed payment:", error);
-              toast.error("Failed to place order. Please try again.");
-            }
+          // Payment not completed: the order is already saved as awaiting
+          // payment and can be paid later from My Orders.
+          ondismiss: () => {
+            navigate(`/Payment Failed`, {
+              state: {
+                orderId,
+                message:
+                  "Your order has been saved, but the payment was not completed. You can retry the payment from My Orders.",
+              },
+            });
           },
         },
       };
@@ -624,7 +673,13 @@ const CheckoutPage = () => {
       paymentObject.open();
     } catch (error) {
       console.error("Payment initialization error:", error);
-      toast.error("Failed to initialize payment. Please try again.");
+      toast.error(
+        error.response?.data?.error ||
+          error.response?.data?.message ||
+          "Failed to initialize payment. Please try again.",
+      );
+    } finally {
+      setIsStartingPayment(false);
     }
   };
 
@@ -670,6 +725,10 @@ const CheckoutPage = () => {
       setIsApplyingCoupon(false);
     }
   };
+
+  // Only decides what the page shows and which request it sends; the server
+  // re-prices the cart and has the final say.
+  const isFreeOrder = cartItems.length > 0 && isZeroAmount(calculateFinalPrice());
 
   const handleRemoveCoupon = () => {
     setAppliedCoupon(null);
@@ -929,6 +988,12 @@ const CheckoutPage = () => {
                 </CardTitle>
               </CardHeader>
               <CardContent>
+                {isFreeOrder ? (
+                  <p className="p-4 rounded-lg bg-gray-700 text-green-400">
+                    No payment required. Your discounts cover the full order
+                    amount.
+                  </p>
+                ) : (
                 <RadioGroup
                   defaultValue="cod"
                   onValueChange={(value) => setPaymentMethod(value)}
@@ -978,6 +1043,7 @@ const CheckoutPage = () => {
                     </Label>
                   </div>
                 </RadioGroup>
+                )}
               </CardContent>
             </Card>
           </div>
@@ -1107,13 +1173,21 @@ const CheckoutPage = () => {
                     <span>Total</span>
                     <span>{formatCurrency(calculateFinalPrice())}</span>
                   </div>
+                  {isFreeOrder && (
+                    <p className="text-sm text-green-400 text-right">
+                      No payment required
+                    </p>
+                  )}
                 </div>
               </CardContent>
             </Card>
 
             <Button
+              disabled={isPlacingFreeOrder || isStartingPayment}
               onClick={() => {
-                if (paymentMethod === "razorpay") {
+                if (isFreeOrder) {
+                  handleFreeOrder();
+                } else if (paymentMethod === "razorpay") {
                   handleRazorpayPayment();
                 } else if (paymentMethod === "Wallet") {
                   handleWalletPayment();
@@ -1124,7 +1198,11 @@ const CheckoutPage = () => {
               className="w-full py-6 text-lg bg-green-500 text-black hover:bg-green-600 transition-colors"
             >
               <Truck className="mr-2 h-5 w-5" />
-              {paymentMethod === "razorpay"
+              {isFreeOrder
+                ? isPlacingFreeOrder
+                  ? "Placing Order..."
+                  : "Place Order"
+                : paymentMethod === "razorpay"
                 ? "Proceed to Pay"
                 : paymentMethod === "Wallet"
                   ? "Pay via Wallet"

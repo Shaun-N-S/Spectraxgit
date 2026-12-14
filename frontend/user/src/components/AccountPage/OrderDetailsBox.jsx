@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import PropTypes from 'prop-types';
 import {
   Dialog,
@@ -11,7 +11,7 @@ import { Package, Truck, CreditCard, Calendar, Tag } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import axiosInstance from '@/axios/userAxios';
 import { toast } from 'react-hot-toast';
-import { formatCurrency } from '@/lib/utils';
+import { formatCurrency, getOrderNumber } from '@/lib/utils';
 import { ShoppingBag } from 'lucide-react';
 import { downloadInvoice } from '../CheckoutPage/InvoiceDownload';
 
@@ -95,9 +95,66 @@ ReturnDialog.propTypes = {
   onSubmit: PropTypes.func.isRequired,
 };
 
+// Asks the customer to confirm before an order is cancelled. While the
+// cancellation is being processed the dialog cannot be dismissed and its
+// confirm button is disabled, so it cannot be submitted twice.
+const CancelOrderDialog = ({ isOpen, orderNumber, isCancelling, onClose, onConfirm }) => (
+  <Dialog
+    open={isOpen}
+    onOpenChange={(open) => {
+      if (!open && !isCancelling) onClose();
+    }}
+  >
+    <DialogContent className="bg-gray-800 text-white">
+      <DialogHeader>
+        <DialogTitle>Cancel order {orderNumber}?</DialogTitle>
+      </DialogHeader>
+      <div className="space-y-2 text-gray-300">
+        <p>Are you sure you want to cancel this order? This cannot be undone.</p>
+        <p className="text-sm text-gray-400">
+          Any amount you have already paid will be refunded to your wallet.
+        </p>
+      </div>
+      <div className="flex justify-end gap-3 pt-2">
+        <Button
+          variant="outline"
+          className="text-black"
+          onClick={onClose}
+          disabled={isCancelling}
+        >
+          Go Back
+        </Button>
+        <Button
+          variant="destructive"
+          onClick={onConfirm}
+          disabled={isCancelling}
+        >
+          {isCancelling ? 'Cancelling...' : 'Yes, Cancel Order'}
+        </Button>
+      </div>
+    </DialogContent>
+  </Dialog>
+);
+
+CancelOrderDialog.propTypes = {
+  isOpen: PropTypes.bool.isRequired,
+  orderNumber: PropTypes.string,
+  isCancelling: PropTypes.bool.isRequired,
+  onClose: PropTypes.func.isRequired,
+  onConfirm: PropTypes.func.isRequired,
+};
+
+// Statuses a customer may cancel from. The server enforces the same rule and
+// is the authority; this only decides whether the button is shown.
+const CUSTOMER_CANCELLABLE_STATUSES = ['Processing', 'Confirmed', 'Payment Failed'];
+
 const OrderDetailsBox = ({ order, open, onOpenChange, onStatusUpdate }) => {
   // Hooks must run on every render, before the early return below.
   const [isReturnDialogOpen, setIsReturnDialogOpen] = useState(false);
+  const [isCancelDialogOpen, setIsCancelDialogOpen] = useState(false);
+  const [isCancelling, setIsCancelling] = useState(false);
+  // Blocks a second request even before the disabled state has re-rendered.
+  const cancelInFlight = useRef(false);
   if (!order) return null;
 
 
@@ -108,32 +165,54 @@ const OrderDetailsBox = ({ order, open, onOpenChange, onStatusUpdate }) => {
 
 
   
+  // Runs only after the customer confirms in CancelOrderDialog.
   const handleCancelOrder = async () => {
-    if (order.orderStatus === 'Shipped' || order.orderStatus === 'Delivered') {
-      toast.error('Orders that are shipped or delivered cannot be cancelled');
+    if (cancelInFlight.current) return;
+    if (!CUSTOMER_CANCELLABLE_STATUSES.includes(order.orderStatus)) {
+      toast.error(`Orders that are ${order.orderStatus.toLowerCase()} cannot be cancelled`);
+      setIsCancelDialogOpen(false);
       return;
     }
-  
+
+    cancelInFlight.current = true;
+    setIsCancelling(true);
     try {
       const response = await axiosInstance.post(
         `/order/status/${order._id}`,
         { status: 'Cancelled' }
       );
-  
+
       if (response.data.wallet) {
         const refundAmount = response.data.wallet.lastTransaction.amount;
         toast.success(`Order cancelled and ${formatCurrency(refundAmount)} refunded to wallet`);
       } else {
         toast.success('Order cancelled successfully');
       }
-      onStatusUpdate(order._id, 'Cancelled');
+      const updatedOrder = response.data.updateOrder;
+      onStatusUpdate(order._id, updatedOrder?.orderStatus || 'Cancelled', updatedOrder);
+      setIsCancelDialogOpen(false);
       onOpenChange(false);
     } catch (error) {
       console.error("Error in cancelling order:", error);
       toast.error(error.response?.data?.message || 'Failed to cancel order');
+      setIsCancelDialogOpen(false);
+    } finally {
+      cancelInFlight.current = false;
+      setIsCancelling(false);
     }
   };
   
+
+  // Reloads this order from the server and updates it in the order list.
+  const refreshOrder = async () => {
+    try {
+      const { data } = await axiosInstance.get(`/fetch/order-details/${order._id}`);
+      const latest = data?.orderDetails;
+      if (latest) onStatusUpdate(order._id, latest.orderStatus, latest);
+    } catch (error) {
+      console.error("Error refreshing order:", error);
+    }
+  };
 
   const handleRetryPayment = async (order) => {
     if (order.orderStatus !== 'Payment Failed') {
@@ -175,20 +254,29 @@ const OrderDetailsBox = ({ order, open, onOpenChange, onStatusUpdate }) => {
               orderId: order._id // Add original order ID
             });
   
-            // ✅ Update order status to "Completed"
-            await axiosInstance.post(`/order/status/${order._id}`, {
+            // Complete the order. The server confirms the payment and moves the
+            // order to Processing (order status) / Completed (payment status).
+            const { data } = await axiosInstance.post(`/order/status/${order._id}`, {
               status: "Processing",
               razorpayOrderId: response.razorpay_order_id,
               razorpayPaymentId: response.razorpay_payment_id,
               razorpaySignature: response.razorpay_signature,
             });
-  
-            toast.success("Payment successful, order updated to Completed.");
-            onStatusUpdate(order._id, 'Completed');
+
+            const updatedOrder = data.updateOrder;
+            toast.success("Payment successful. Your order is now being processed.");
+            onStatusUpdate(order._id, updatedOrder?.orderStatus || 'Processing', updatedOrder);
             onOpenChange(false);
           } catch (error) {
             console.error("Error verifying payment:", error);
             toast.error(error.response?.data?.message || "Payment verification failed. Please try again.");
+            // 409: the payment was received but could not complete the order
+            // (e.g. an item sold out) and was refunded to the wallet. Show the
+            // order as the server now has it.
+            if (error.response?.status === 409) {
+              await refreshOrder();
+              onOpenChange(false);
+            }
           }
         },
         prefill: {
@@ -249,6 +337,9 @@ const OrderDetailsBox = ({ order, open, onOpenChange, onStatusUpdate }) => {
       // Create a properly formatted order object for the invoice
       const formattedOrder = {
         _id: order._id,
+        orderNumber: order.orderNumber,
+        paymentMethod: order.paymentMethod,
+        paymentStatus: order.paymentStatus,
         orderDate: order.orderDate,
         createdAt: order.createdAt,
         products: order.products.map(product => ({
@@ -288,6 +379,7 @@ const OrderDetailsBox = ({ order, open, onOpenChange, onStatusUpdate }) => {
               <span>Order Details</span>
             </div>
           </DialogTitle>
+          <p className="text-gray-300 mt-2 font-mono">{getOrderNumber(order)}</p>
           <div className="flex items-center space-x-2 text-gray-400 mt-2">
             <Calendar className="w-4 h-4" />
             <span>Order placed on {new Date(order.orderDate).toLocaleDateString()}</span>
@@ -407,11 +499,12 @@ const OrderDetailsBox = ({ order, open, onOpenChange, onStatusUpdate }) => {
           Retry Payment
         </Button>
       )}
-      {order.orderStatus !== "Shipped" && order.orderStatus !== "Delivered" && order.orderStatus !== "Payment Failed" && (
+      {CUSTOMER_CANCELLABLE_STATUSES.includes(order.orderStatus) && (
         <Button
           variant="destructive"
           className="w-40"
-          onClick={handleCancelOrder}
+          onClick={() => setIsCancelDialogOpen(true)}
+          disabled={isCancelling}
         >
           Cancel Order
         </Button>
@@ -443,6 +536,14 @@ const OrderDetailsBox = ({ order, open, onOpenChange, onStatusUpdate }) => {
   onSubmit={handleReturnOrder}
 />
 
+<CancelOrderDialog
+  isOpen={isCancelDialogOpen}
+  orderNumber={getOrderNumber(order)}
+  isCancelling={isCancelling}
+  onClose={() => setIsCancelDialogOpen(false)}
+  onConfirm={handleCancelOrder}
+/>
+
       </DialogContent>
     </Dialog>
   );
@@ -452,10 +553,12 @@ OrderDetailsBox.propTypes = {
   // null until the customer selects an order (the component renders nothing)
   order: PropTypes.shape({
     _id: PropTypes.string,
+    orderNumber: PropTypes.string,
     orderStatus: PropTypes.string,
     orderDate: PropTypes.string,
     createdAt: PropTypes.string,
     paymentMethod: PropTypes.string,
+    paymentStatus: PropTypes.string,
     totalAmount: PropTypes.number,
     finalAmount: PropTypes.number,
     customerName: PropTypes.string,

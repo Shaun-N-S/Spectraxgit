@@ -72,9 +72,7 @@ const AddCart = async (req, res) => {
         .json({ message: CART_MESSAGES.VARIANT_NOT_FOUND });
     }
 
-    // Add atomically, so concurrent requests cannot push the line above stock:
-    // an existing line is only incremented while the result stays within
-    // stock, and a new line is only pushed if no line for this variant exists.
+    
     const stock = variant.availableQuantity || 0;
     if (quantity > stock) {
       return res

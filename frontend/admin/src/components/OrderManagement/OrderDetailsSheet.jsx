@@ -10,9 +10,12 @@ import {
   formatCurrency,
   formatDate,
   getCustomer,
+  getOrderNumber,
+  NO_PAYMENT_REQUIRED,
   orderStatusClass,
   payableAmount,
   paymentStatusClass,
+  paymentStatusLabel,
 } from "./orderFormat";
 
 // Fields are optional unless the component cannot render without them; the
@@ -23,6 +26,8 @@ const dateValue = PropTypes.oneOfType([
 ]);
 
 const orderShape = PropTypes.shape({
+  _id: PropTypes.string,
+  orderNumber: PropTypes.string,
   userId: PropTypes.oneOfType([
     PropTypes.string,
     PropTypes.shape({
@@ -140,7 +145,8 @@ function OrderDetailsSheet({ order, onOpenChange }) {
             )}
           </div>
           <SheetDescription>
-            Placed on {formatDate(order.orderDate || order.createdAt)}
+            <span className="font-mono">{getOrderNumber(order)}</span>
+            {" · "}Placed on {formatDate(order.orderDate || order.createdAt)}
           </SheetDescription>
         </SheetHeader>
 
@@ -219,9 +225,9 @@ function OrderDetailsSheet({ order, onOpenChange }) {
             {order.paymentStatus && (
               <Row label="Payment status">
                 <span
-                  className={`px-2 py-1 rounded-full text-xs ${paymentStatusClass(order.paymentStatus)}`}
+                  className={`px-2 py-1 rounded-full text-xs ${paymentStatusClass(paymentStatusLabel(order))}`}
                 >
-                  {order.paymentStatus}
+                  {paymentStatusLabel(order)}
                 </span>
               </Row>
             )}
@@ -246,7 +252,9 @@ function OrderDetailsSheet({ order, onOpenChange }) {
               </Row>
             )}
             <Row label="Amount payable">
-              {formatCurrency(payableAmount(order))}
+              {order.paymentMethod === NO_PAYMENT_REQUIRED
+                ? "No payment required"
+                : formatCurrency(payableAmount(order))}
             </Row>
           </Section>
 

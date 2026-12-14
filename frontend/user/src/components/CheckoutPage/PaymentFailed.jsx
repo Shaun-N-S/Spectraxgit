@@ -1,9 +1,11 @@
 import { Button } from "@/components/ui/button";
 import { AlertCircle } from "lucide-react";
-import { useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 
 const PaymentFailed = () => {
   const navigate = useNavigate();
+  // Checkout passes a message when the order was saved but not paid.
+  const message = useLocation().state?.message;
 
   return (
     <div className="min-h-screen flex flex-col items-center justify-center bg-gray-900 text-white px-4">
@@ -21,7 +23,8 @@ const PaymentFailed = () => {
 
         {/* Description */}
         <p className="text-gray-400 mb-6">
-          Unfortunately, we couldn’t process your payment. Please check your payment details or try again.
+          {message ||
+            "Unfortunately, we couldn’t process your payment. Please check your payment details or try again."}
         </p>
 
         {/* Retry and Back Buttons */}
