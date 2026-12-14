@@ -267,6 +267,9 @@ const PAYMENT_MESSAGES = Object.freeze({
   AMOUNT_MISMATCH: "The payment amount does not match the order total. Please try again.",
   ALREADY_USED: "This payment has already been used for another order.",
   RETRY_OUT_OF_STOCK_REFUNDED: "Payment received, but an item is now out of stock. The amount was refunded to your wallet.",
+  NOT_REQUIRED: "No payment is required for this order. Please place the order without paying.",
+  NOT_AWAITING_PAYMENT_REFUNDED: "Payment received, but this order was no longer awaiting payment. The amount was refunded to your wallet.",
+  REQUIRED: "This order requires payment. Please refresh the checkout page and choose a payment method.",
 });
 
 const WALLET_MESSAGES = Object.freeze({

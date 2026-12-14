@@ -1,6 +1,12 @@
 const mongoose = require('mongoose');
 
 const orderSchema = new mongoose.Schema({
+ 
+  orderNumber: {
+    type: String,
+    unique: true,
+    sparse: true,
+  },
   userId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: "User",
@@ -68,7 +74,7 @@ const orderSchema = new mongoose.Schema({
   },
   paymentMethod: {
     type: String,
-    enum: ['Cash on Delivery', 'RazorpayX','Wallet'],
+    enum: ['Cash on Delivery', 'RazorpayX','Wallet', 'No Payment Required'],
     required: true,
   },
   paymentStatus: {

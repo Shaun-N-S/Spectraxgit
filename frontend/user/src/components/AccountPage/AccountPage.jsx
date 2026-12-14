@@ -14,7 +14,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useSelector } from "react-redux";
 import axiosInstance from "@/axios/userAxios";
 import toast from "react-hot-toast";
-import { formatCurrency } from "@/lib/utils";
+import { formatCurrency, getOrderNumber } from "@/lib/utils";
 import {
   Package,
   Pencil,
@@ -528,10 +528,14 @@ export default function AccountPage() {
   };
 
   // In AccountPage.jsx, add this function
-  const updateOrderStatus = (orderId, newStatus) => {
+  // `updatedOrder` (optional) is the order as returned by the server, so the
+  // list shows exactly what was saved (status, payment status, ...).
+  const updateOrderStatus = (orderId, newStatus, updatedOrder) => {
     setOrderDetails((prevOrders) =>
       prevOrders.map((order) =>
-        order._id === orderId ? { ...order, orderStatus: newStatus } : order,
+        order._id === orderId
+          ? { ...order, ...updatedOrder, orderStatus: newStatus }
+          : order,
       ),
     );
   };
@@ -948,7 +952,7 @@ export default function AccountPage() {
                           <Package className="w-6 h-6 text-gray-300" />
                           <div>
                             <p className="font-semibold text-lg text-white">
-                              Order #{order._id.slice(-6)}
+                              Order {getOrderNumber(order)}
                             </p>
                             <p className="text-sm text-gray-400">
                               Placed on:{" "}

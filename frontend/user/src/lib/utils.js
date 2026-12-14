@@ -39,3 +39,34 @@ export function getActiveOfferPercent(offer, now = new Date()) {
 export function formatCurrencyForPdf(amount) {
   return inrCodeFormatter.format(Number(amount) || 0).replace(/\s/g, " ");
 }
+
+// Payment method the server records for an order whose payable amount is ₹0.
+export const NO_PAYMENT_REQUIRED = "No Payment Required";
+
+// True when nothing is payable (compared in paise, like the server).
+export function isZeroAmount(amount) {
+  return Math.round((Number(amount) || 0) * 100) === 0;
+}
+
+export function isNoPaymentOrder(order) {
+  return order?.paymentMethod === NO_PAYMENT_REQUIRED;
+}
+
+// How an order's amount is described to the customer, from its payment state:
+// paid, to be collected on delivery (COD not yet paid), or still due.
+// No-payment orders are labelled separately ("No payment required").
+export function getPaymentAmountLabel(order) {
+  if (order?.paymentStatus === "Completed") return "Paid Amount";
+  if (order?.paymentMethod === "Cash on Delivery") {
+    return "Amount to be collected on delivery";
+  }
+  return "Amount Due";
+}
+
+// The order number shown to customers, e.g. SPX-20261209-000123. Orders placed
+// before order numbers existed fall back to a short form of their id.
+export function getOrderNumber(order) {
+  if (order?.orderNumber) return order.orderNumber;
+  const id = String(order?._id || order?.orderId || "");
+  return id ? `#${id.slice(-8).toUpperCase()}` : "";
+}

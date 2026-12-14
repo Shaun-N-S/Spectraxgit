@@ -124,4 +124,19 @@ const priceCartForCheckout = async ({ userId, couponCode }) => {
 // Razorpay amounts are in paise.
 const toPaise = (rupees) => Math.round(Number(rupees) * 100);
 
-module.exports = { priceCartForCheckout, isOfferActive, toPaise, COD_MAX_ITEM_PRICE };
+// Payment method of an order whose payable amount is ₹0: nothing is charged,
+// so no Razorpay payment, wallet debit or cash collection takes place.
+const NO_PAYMENT_REQUIRED = "No Payment Required";
+
+// True when nothing is payable. Compared in paise so floating-point leftovers
+// (e.g. 1e-13 after a full discount) count as zero.
+const isZeroAmount = (rupees) => toPaise(rupees) === 0;
+
+module.exports = {
+  priceCartForCheckout,
+  isOfferActive,
+  toPaise,
+  isZeroAmount,
+  COD_MAX_ITEM_PRICE,
+  NO_PAYMENT_REQUIRED,
+};

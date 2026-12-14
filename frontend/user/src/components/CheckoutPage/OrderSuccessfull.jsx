@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { formatCurrency } from '@/lib/utils'
+import { formatCurrency, getOrderNumber, getPaymentAmountLabel, isNoPaymentOrder } from '@/lib/utils'
 import { useParams, useLocation, Link, useNavigate } from 'react-router-dom'
 import { CheckCircle, Truck, ShoppingBag, ArrowRight, AlertCircle } from 'lucide-react'
 import { Button } from "@/components/ui/button"
@@ -130,10 +130,14 @@ export default function OrderSuccessful() {
           <CardContent className="space-y-6">
             <div className="bg-gray-700 p-4 rounded-lg">
               <h3 className="text-xl font-semibold mb-2">Order Details</h3>
-              <p><strong>Order ID:</strong> {orderDetails._id || orderDetails.orderId}</p>
+              <p><strong>Order Number:</strong> {getOrderNumber(orderDetails)}</p>
               <p><strong>Applied coupon :</strong>{orderDetails.coupon?.code || 'Nill'}</p>
               <p><strong>Total Amount:</strong> {formatCurrency(orderDetails.totalAmount)}</p>
-              <p><strong>Paid Amount : </strong>{formatCurrency(orderDetails.finalAmount)}</p>
+              {isNoPaymentOrder(orderDetails) ? (
+                <p><strong>Payment:</strong> No payment required</p>
+              ) : (
+                <p><strong>{getPaymentAmountLabel(orderDetails)}: </strong>{formatCurrency(orderDetails.finalAmount)}</p>
+              )}
               <p><strong>Order Date:</strong> {new Date(orderDetails.createdAt || orderDetails.orderDate).toLocaleString()}</p>
             </div>
             <div className="bg-gray-700 p-4 rounded-lg">
